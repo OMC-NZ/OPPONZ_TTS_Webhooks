@@ -38,9 +38,8 @@ function trimToMax(value, maxLength) {
     return String(value ?? "").trim().slice(0, maxLength);
 }
 
-async function createOrder(shopShort, body) {
+async function createOrder(shopShort, body, { beforeSubmit, afterSubmit } = {}) {
     const url = process.env.CEVA_ORDER_URL;
-    const token = await getCEVAToken();
     const lineDetails = normalizeLineDetails(body.line_items);
     const shippingAddress = body.shipping_address || {};
     // 如果过滤后没东西，直接返回，不去调 CEVA
@@ -108,13 +107,17 @@ async function createOrder(shopShort, body) {
     //     ]
     // }
 
+    const token = await getCEVAToken();
+    if (beforeSubmit && !beforeSubmit()) return { skipped: true };
+
     const res = await postJSONToCEVA(
         url,
         payload,
         { Authorization: `Bearer ${token}` }, // headers
-        { timeoutMs: 15000, retries: 2, baseDelayMs: 500 } // 可调参数
+        { timeoutMs: 15000, retries: beforeSubmit ? 0 : 2, baseDelayMs: 500 }
     );
 
+    afterSubmit?.();
     const data = await res.json();
 
     return {

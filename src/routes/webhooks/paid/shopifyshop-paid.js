@@ -7,6 +7,7 @@ const caveCreateOrder = require("../../../ceva/createOrder");
 const { ceva_oos } = require("../../../mailContent/ceva_oos");
 const { getNZLogTime } = require("../../../utils/timeUtils");
 const { sendMail } = require("../../../utils/sendMail");
+const ttsOrderRisk = require("../../../ceva/ttsOrderRisk");
 
 const router = express.Router();
 const RAW_LIMIT = process.env.WEBHOOK_RAW_LIMIT || "5mb";
@@ -32,8 +33,9 @@ router.use(hmacVerify({ secrets: WEBHOOK_SECRETS, allowUnverified: ALLOW_UNVERIF
 router.post("/", async (req, res) => {
     const ts = new Date().toLocaleString("en-NZ", { timeZone: "Pacific/Auckland", hour12: false }).replace(/[:/,\s]/g, "-");
 
-    // 先 ACK, 避免 Shopify 重试
-    res.status(200).send("OK");
+    const shopDomain = req.get("X-Shopify-Shop-Domain") || "";
+    const isTts = shopDomain === ttsOrderRisk.shopDomain;
+    if (!isTts) res.status(200).send("OK");
 
     console.log(`[${ts}] webhook received: ${req.originalUrl}`);
 
@@ -42,12 +44,14 @@ router.post("/", async (req, res) => {
     try {
         if (!Buffer.isBuffer(req.body)) {
             console.error(`[${ts}] req.body is not Buffer. type=${typeof req.body}`);
+            if (isTts) res.sendStatus(400);
             return;
         }
 
         rawText = req.body.toString("utf8");
     } catch (e) {
         console.error(`[${ts}] failed to read raw body:`, e);
+        if (isTts) res.sendStatus(400);
         return;
     }
 
@@ -59,7 +63,6 @@ router.post("/", async (req, res) => {
         console.warn(`[${ts}] [提示] X-Shopify-Topic=${topic}, 但路由为 /orders/paid`);
     }
 
-    const shopDomain = req.get("X-Shopify-Shop-Domain");
     const shopName = shopDomain.replace(".myshopify.com", "");
     const shopShortNameMap = {
         "thetechnologystorenz": {
@@ -103,6 +106,7 @@ router.post("/", async (req, res) => {
         order = JSON.parse(rawText);
     } catch (e) {
         console.error(`[${ts}] JSON parse failed:`, e);
+        if (isTts) res.sendStatus(400);
 
         try {
             await sendMail({
@@ -120,8 +124,28 @@ router.post("/", async (req, res) => {
         return;
     }
 
+    if (isTts) {
+        const orderId = ttsOrderRisk.getOrderId(order?.admin_graphql_api_id, order?.id);
+        if (!orderId) {
+            const saved = saveRawJSON(`ttsPaidMissingId_${Date.now()}.json`, rawText);
+            console.error("[TTS Shopify] Paid order held: missing Shopify order ID", { saved });
+            return res.sendStatus(400);
+        }
+
+        ttsOrderRisk.recordPaid(orderId, shopShort, order);
+        res.status(200).send("OK");
+        await ttsOrderRisk.submitIfLow(orderId, processPaidOrder);
+        return;
+    }
+
+    await processPaidOrder(shopShort, order, undefined, rawText, ts);
+});
+
+async function processPaidOrder(shopShort, order, submission, rawText = JSON.stringify(order),
+    ts = new Date().toLocaleString("en-NZ", { timeZone: "Pacific/Auckland", hour12: false }).replace(/[:/,\s]/g, "-")) {
     try {
-        const data = await caveCreateOrder(shopShort, order);
+        const data = await caveCreateOrder(shopShort, order, submission);
+        if (data?.skipped && submission) return data;
         const type = data?.errorWarnings?.[0]?.errorType;
 
         if (type === "API_Warning") {
@@ -165,7 +189,7 @@ router.post("/", async (req, res) => {
         const saved = saveRawJSON(`createOrderError_${order?.order_number || "unknown"}_${ts}.json`, rawText);
         if (saved) console.log(`已保存原始负载到 ${saved}. Error logs: logs/errors/OPPONZ-TTS-Webhooks-error.log`);
     }
-});
+}
 
 // 未知子路径兜底 (可选)
 router.all(/.*/, (_req, res) => {
@@ -173,3 +197,4 @@ router.all(/.*/, (_req, res) => {
 });
 
 module.exports = router;
+module.exports.processPaidOrder = processPaidOrder;
